@@ -11,8 +11,8 @@ android {
         applicationId 'com.keymapper.diag'
         minSdk 26
         targetSdk 34
-        versionCode((System.getenv("VERSION_CODE") ?: "15").toInteger())
-        versionName(System.getenv("VERSION_NAME") ?: "1.5")
+        versionCode((System.getenv("VERSION_CODE") ?: "17").toInteger())
+        versionName(System.getenv("VERSION_NAME") ?: "1.7")
     }
     signingConfigs {
         if (hasRelease) {

@@ -118,6 +118,8 @@ class MainActivity : Activity() {
     }
 
     private fun controllers() {
+        add("Status (press to refresh)\n" +
+            (DiagService.instance?.status() ?: "Accessibility is OFF")) { show() }
         pads().forEach { add("${it.name}\nConnected") }
         live = add("Press a controller button")
         sticks = add("Move a stick")

@@ -53,6 +53,8 @@ class DiagService : AccessibilityService() {
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
     private var mover: Runnable? = null
     val connected get() = engine != null
+    fun status(): String = try { engine?.status() ?: "Engine NOT connected. Check Shizuku." }
+        catch (e: Exception) { "Engine error: $e" }
     private val received = Shizuku.OnBinderReceivedListener { connect() }
     private val dead = Shizuku.OnBinderDeadListener { engine = null; binding = false }
     private val permission = Shizuku.OnRequestPermissionResultListener { _, _ -> connect() }
@@ -62,7 +64,7 @@ class DiagService : AccessibilityService() {
             Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) return
         binding = true
         val args = Shizuku.UserServiceArgs(ComponentName(packageName, Engine::class.java.name))
-            .daemon(false).processNameSuffix("engine").version(15)
+            .daemon(false).processNameSuffix("engine").version(17)
         try { Shizuku.bindUserService(args, connection) }
         catch (e: Exception) { binding = false; toast("Shizuku error: ${e.message}") }
         handler.postDelayed({ if (engine == null) binding = false }, 10000)

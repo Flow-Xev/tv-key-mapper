@@ -20,26 +20,18 @@ class Engine : IEngine.Stub() {
     private class Pointer(val id: Int, var x: Float, var y: Float)
 
     /**
-     * Per-axis calibration. Many pads do NOT center exactly at (min+max)/2, and most report a
-     * resting value with some jitter even when untouched. We track an observed center and a
-     * small dead-band around it instead of trusting the declared min/max to be symmetric.
+     * The center is always the middle of the declared range. The value reported at scan time is
+     * NOT a safe center: before the first input it is often 0, which on a 0..255 pad means
+     * "full up-left", leaving sticks stuck down-right and triggers stuck pressed.
+     * Small drift is handled by the radial deadzone.
      */
-    private class Axis(declaredMin: Float, declaredMax: Float) {
-        val min = declaredMin
-        val max = declaredMax
-        // Assume symmetric range as a starting guess; refined once we see a resting value.
-        var center = (declaredMin + declaredMax) / 2f
-
-        /** Normalize a raw value to roughly [-1, 1], recentered, with a small noise dead-band. */
+    private class Axis(val min: Float, val max: Float, val initial: Float) {
         fun normalize(raw: Float): Float {
-            val halfSpan = max(max - center, center - min).let { if (it > 0f) it else 1f }
-            var v = (raw - center) / halfSpan
-            // Kill tiny jitter around rest so a stick that isn't perfectly centered mechanically
-            // doesn't read as a permanent small push (this is what causes "drifting"/stuck pointers).
-            val noiseFloor = 0.05f
-            if (abs(v) < noiseFloor) v = 0f
-            return v.coerceIn(-1f, 1f)
+            if (max <= min) return 0f
+            return ((raw - (min + max) / 2f) / ((max - min) / 2f)).coerceIn(-1f, 1f)
         }
+        fun atMin() = initial <= min + (max - min) * 0.05f
+        fun nearMiddle() = abs(normalize(initial)) < 0.25f
     }
 
     private val pointers = LinkedHashMap<String, Pointer>()
@@ -68,9 +60,22 @@ class Engine : IEngine.Stub() {
     private val inject = InputManager::class.java
         .getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
 
+    private val devices = LinkedHashMap<String, String>()
+    private var events = 0L
+    private var sent = 0
+    private var failed = 0
+    private var error = "none"
+    private var profileKeys = "none"
+    private var lastSticks = "none"
+
+    @Synchronized override fun status(): String =
+        "Controllers: ${devices.values.joinToString().ifEmpty { "NONE FOUND" }}\n" +
+            "Input events: $events\nLast sticks: $lastSticks\nLast layout: $profileKeys\n" +
+            "Touches sent: $sent, failed: $failed\nError: $error"
+
     init {
         thread { while (true) { synchronized(this) { camera() }; Thread.sleep(16) } }
-        thread { while (true) { try { scan() } catch (e: Exception) {}; Thread.sleep(2000) } }
+        thread { while (true) { try { scan() } catch (e: Exception) { error = "scan: $e" }; Thread.sleep(2000) } }
     }
 
     @Synchronized override fun setProfile(profile: String, width: Int, height: Int) {
@@ -89,6 +94,7 @@ class Engine : IEngine.Stub() {
             val (x, y) = pos.split(",")
             name to (x.toFloat() to y.toFloat())
         }
+        if (map.isNotEmpty()) profileKeys = map.keys.filter { !it.startsWith("@") }.joinToString()
         map["@cfg"]?.let { size = it.first; speed = it.second }
         map["@dz"]?.let {
             deadzone = it.first.coerceIn(0.05f, 0.6f)
@@ -110,10 +116,7 @@ class Engine : IEngine.Stub() {
                 val value = m.groupValues[2].toFloat()
                 val min = m.groupValues[3].toFloat()
                 val max = m.groupValues[4].toFloat()
-                val a = Axis(min, max)
-                // If the device reports its current resting value and it's inside the range,
-                // trust it as the true center rather than assuming the range's midpoint.
-                if (value in min..max) a.center = value
+                val a = Axis(min, max, value)
                 ranges[code] = a
             }
             if (!Regex("\\b0130\\b").containsMatchIn(block)) continue
@@ -127,11 +130,19 @@ class Engine : IEngine.Stub() {
         val offset = if (long) 16 else 8
         val values = HashMap<Int, Float>()
         // Xbox USB and PlayStation use RX/RY for the right stick; many others use Z/RZ.
-        val rxry = 3 in ranges && 4 in ranges
+        // Pads with GAS/BRAKE triggers, or with triggers resting on RX/RY, use Z/RZ instead.
+        val rxry = 3 in ranges && 4 in ranges && 9 !in ranges && 10 !in ranges &&
+            !(ranges[3]!!.atMin() && ranges[4]!!.atMin() &&
+                ranges[2]?.nearMiddle() == true && ranges[5]?.nearMiddle() == true)
+        // Sticks are applied once per input report, so X and Y always change together.
+        val changed = LinkedHashSet<String>()
         val rx = if (rxry) 3 else 2
         val ry = if (rxry) 4 else 5
         val l2 = if (rxry) 2 else 10
         val r2 = if (rxry) 5 else 9
+        synchronized(this) {
+            devices[path] = "${path.substringAfterLast('/')} right=$rx,$ry axes=${ranges.keys.sorted()}"
+        }
         try {
             DataInputStream(FileInputStream(path)).use { input ->
                 while (true) {
@@ -141,6 +152,19 @@ class Engine : IEngine.Stub() {
                     val code = b.getShort(offset + 2).toInt()
                     val value = b.getInt(offset + 4)
                     synchronized(this) {
+                        if (type == 1 || type == 3) events++
+                        if (type == 0 && code == 0) {
+                            changed.forEach {
+                                when (it) {
+                                    "LS" -> stick(it, values[0] ?: 0f, values[1] ?: 0f)
+                                    "RS" -> stick(it, values[rx] ?: 0f, values[ry] ?: 0f)
+                                    else -> stick(it, values[16] ?: 0f, values[17] ?: 0f)
+                                }
+                            }
+                            changed.clear()
+                            lastSticks = "L %.1f,%.1f  R %.1f,%.1f".format(
+                                values[0] ?: 0f, values[1] ?: 0f, values[rx] ?: 0f, values[ry] ?: 0f)
+                        }
                         if (type == 1 && code in 544..547) {
                             values[code] = if (value != 0) 1f else 0f
                             button("B$code", value != 0)
@@ -152,19 +176,19 @@ class Engine : IEngine.Stub() {
                             val norm = a?.normalize(value.toFloat()) ?: value.toFloat().coerceIn(-1f, 1f)
                             values[code] = norm
                             when (code) {
-                                0, 1 -> stick("LS", values[0] ?: 0f, values[1] ?: 0f)
-                                rx, ry -> stick("RS", values[rx] ?: 0f, values[ry] ?: 0f)
+                                0, 1 -> changed.add("LS")
+                                rx, ry -> changed.add("RS")
                                 16, 17 -> {
                                     val h = values[16] ?: 0f
                                     val v = values[17] ?: 0f
-                                    stick("DPAD", h, v)
+                                    changed.add("DPAD")
                                     button("B546", h < -0.5f)
                                     button("B547", h > 0.5f)
                                     button("B544", v < -0.5f)
                                     button("B545", v > 0.5f)
                                 }
-                                l2 -> button("B312", values[code]!! > 0.5f)
-                                r2 -> button("B313", values[code]!! > 0.5f)
+                                l2 -> button("B312", values[code]!! > -0.5f)
+                                r2 -> button("B313", values[code]!! > -0.5f)
                             }
                         }
                     }
@@ -172,6 +196,8 @@ class Engine : IEngine.Stub() {
             }
         } catch (e: Exception) {
             synchronized(this) {
+                error = "read: $e"
+                devices.remove(path)
                 camX = 0f; camY = 0f; camOffX = 0f; camOffY = 0f
                 generation++; held.clear(); pointers.keys.toList().forEach { up(it) }
             }
@@ -288,16 +314,18 @@ class Engine : IEngine.Stub() {
         }
         val cx = p.first * width
         val cy = p.second * height
+        // Touch down first and start dragging on the next tick, so the game sees a clean swipe.
+        if ("RS" !in pointers) return down("RS", cx, cy)
         val usable = ((length - deadzone) / (1f - deadzone)).coerceIn(0f, 1f)
         val eased = usable.toDouble().pow(curve.toDouble()).toFloat()
         val nx = camX / length
         val ny = camY / length
         // Pixels per second at full deflection, scaled by the chosen camera speed; dt makes this
         // frame-rate independent so a slow tick still moves the same total distance as two fast ones.
-        val pixelsPerSecond = speed * height * 0.75f
+        val pixelsPerSecond = speed * height * 1.2f
         camOffX += nx * eased * pixelsPerSecond * (dt / 1000f)
         camOffY += ny * eased * pixelsPerSecond * (dt / 1000f)
-        val maxRadius = height * 0.25f
+        val maxRadius = height * 0.38f
         val offLength = hypot(camOffX, camOffY)
         if (offLength > maxRadius) {
             // Reached the edge of the travel circle: lift, reset the virtual offset to zero and
@@ -310,7 +338,6 @@ class Engine : IEngine.Stub() {
         }
         val x = (cx + camOffX).coerceIn(0f, width - 1f)
         val y = (cy + camOffY).coerceIn(0f, height - 1f)
-        if ("RS" !in pointers) down("RS", cx, cy)
         down("RS", x, y)
     }
 
@@ -355,7 +382,9 @@ class Engine : IEngine.Stub() {
         }
         val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, list.size,
             props, coords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
-        try { inject.invoke(manager, event, 0) } catch (e: Exception) {}
+        try {
+            if (inject.invoke(manager, event, 0) == true) sent++ else failed++
+        } catch (e: Exception) { failed++; error = "touch: ${e.cause ?: e}" }
         event.recycle()
     }
 }

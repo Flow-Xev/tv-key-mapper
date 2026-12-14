@@ -21,7 +21,6 @@ class DiagService : AccessibilityService() {
     private var paused = false
     private var editor: View? = null
     private var menu: View? = null
-    private var orb: View? = null
     private var choice = 0
     // name:x,y,type as screen fractions. Starting points only; game layouts differ.
     private val presets = listOf(
@@ -61,7 +60,7 @@ class DiagService : AccessibilityService() {
             Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) return
         binding = true
         val args = Shizuku.UserServiceArgs(ComponentName(packageName, Engine::class.java.name))
-            .daemon(false).processNameSuffix("engine").version(10)
+            .daemon(false).processNameSuffix("engine").version(11)
         try { Shizuku.bindUserService(args, connection) }
         catch (e: Exception) { binding = false; toast("Shizuku error: ${e.message}") }
         handler.postDelayed({ if (engine == null) binding = false }, 10000)
@@ -111,7 +110,6 @@ class DiagService : AccessibilityService() {
         val profile = prefs.getString(game, "") ?: ""
         send(if (paused || editor != null || menu != null || profile.isEmpty()) ""
             else "$profile;@cfg:${cfg.getFloat("size", 0.12f)},${cfg.getFloat("speed", 1f)}")
-        updateOrb()
     }
 
     private fun overlay(view: View, w: Int, h: Int, place: Int) {
@@ -121,25 +119,9 @@ class DiagService : AccessibilityService() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN, PixelFormat.TRANSLUCENT).apply { gravity = place })
     }
 
-    private fun updateOrb() {
-        orb?.let { windows.removeView(it) }
-        orb = null
-        if (!cfg.getBoolean("orb", true) || game.isEmpty() || editor != null || menu != null) return
-        val view = View(this).apply {
-            background = android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.OVAL
-                setColor(if (paused) 0xFF555555.toInt() else 0xFFC8CCD2.toInt())
-                setStroke(4, Color.WHITE)
-            }
-            alpha = cfg.getFloat("alpha", 0.7f)
-        }
-        overlay(view, 48, 48, Gravity.TOP or Gravity.END)
-        orb = view
-    }
-
     private fun options() = listOf("Edit mappings", "Auto layout: shooter", "Auto layout: racing",
         "Auto layout: action", if (paused) "Resume mapping" else "Pause mapping",
-        if (cfg.getBoolean("orb", true)) "Hide orb" else "Show orb", "Close")
+        "Close")
 
     private fun openMenu() {
         choice = 0
@@ -155,7 +137,7 @@ class DiagService : AccessibilityService() {
                 }
             }
         }
-        overlay(view, 520, 580, Gravity.CENTER)
+        overlay(view, 520, 500, Gravity.CENTER)
         menu = view
         apply()
     }
@@ -175,7 +157,6 @@ class DiagService : AccessibilityService() {
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_BUTTON_A -> {
                 val picked = choice
                 if (picked == 4) paused = !paused
-                if (picked == 5) cfg.edit().putBoolean("orb", !cfg.getBoolean("orb", true)).apply()
                 closeMenu()
                 val fresh = game.startsWith("com.dts.freefire") && !prefs.contains(game)
                 if (picked == 0) openEditor(if (fresh) presets[0] else null)

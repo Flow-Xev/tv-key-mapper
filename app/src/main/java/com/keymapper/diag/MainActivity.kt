@@ -16,7 +16,7 @@ import android.widget.TextView
 import rikka.shizuku.Shizuku
 
 class MainActivity : Activity() {
-    private val pages = listOf("Dashboard", "Controllers", "Game profiles", "Remote shortcut", "Settings", "How to use")
+    private val pages = listOf("Dashboard", "Controllers", "Game profiles", "Menu button", "Settings", "How to use")
     private var page = 0
     private var assigning = false
     private lateinit var content: LinearLayout
@@ -146,8 +146,8 @@ class MainActivity : Activity() {
 
     private fun shortcut() {
         val key = KeyEvent.keyCodeToString(cfg.getInt("shortcut", KeyEvent.KEYCODE_MENU))
-        add("Current: $key\nPress: toolbox. Hold: pause or resume.")
-        add(if (assigning) "Now press the new remote button" else "Assign a new button") { assigning = true; show() }
+        add("Current: $key\nPress: open menu. Hold: pause or resume.")
+        add(if (assigning) "Now press the button you want" else "Set a new button (remote or controller)") { assigning = true; show() }
     }
 
     private fun settings() {
@@ -159,12 +159,6 @@ class MainActivity : Activity() {
                 show()
             }
         }
-        val orb = cfg.getBoolean("orb", true)
-        add("Floating orb\n${if (orb) "Shown in games" else "Hidden"}") {
-            cfg.edit().putBoolean("orb", !orb).apply()
-            show()
-        }
-        choice("Orb visibility", "alpha", 0.7f, listOf(0.4f, 0.7f, 1f), listOf("Faint", "Medium", "Solid"))
         choice("Stick size", "size", 0.12f, listOf(0.08f, 0.12f, 0.16f), listOf("Small", "Medium", "Large"))
         choice("Right stick", "speed", 1f, listOf(0f, 0.5f, 0.75f, 1f, 1.5f, 2f, 3f),
             listOf("Joystick", "Camera 0.5x", "Camera 0.75x", "Camera 1x", "Camera 1.5x", "Camera 2x", "Camera 3x"))

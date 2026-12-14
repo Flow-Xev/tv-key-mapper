@@ -81,6 +81,10 @@ jobs:
           echo "apk=$out" >> "$GITHUB_OUTPUT"
           rm -f "$RUNNER_TEMP/release.keystore"
 
+      - name: Release notes
+        run: |
+          { [ -f RELEASE_NOTES.md ] && cat RELEASE_NOTES.md && echo; echo "---"; echo "Signed: ${{ steps.ks.outputs.signed }} · build ${{ steps.v.outputs.code }} · commit ${{ github.sha }}"; echo; echo "SHA-256: \`$(cut -d' ' -f1 ${{ steps.out.outputs.apk }}.sha256)\`"; } > "$RUNNER_TEMP/notes.md"
+
       - uses: actions/upload-artifact@v4
         with:
           name: TVKeyMapper-${{ steps.v.outputs.name }}
@@ -96,5 +100,4 @@ jobs:
           files: |
             ${{ steps.out.outputs.apk }}
             ${{ steps.out.outputs.apk }}.sha256
-          body: |
-            Signed: ${{ steps.ks.outputs.signed }} · build ${{ steps.v.outputs.code }} · commit ${{ github.sha }}
+          body_path: ${{ runner.temp }}/notes.md

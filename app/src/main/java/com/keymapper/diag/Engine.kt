@@ -10,11 +10,38 @@ import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.concurrent.thread
+import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.pow
 
 /** Runs in a Shizuku process with shell rights: reads controllers, injects touches. */
 class Engine : IEngine.Stub() {
     private class Pointer(val id: Int, var x: Float, var y: Float)
+
+    /**
+     * Per-axis calibration. Many pads do NOT center exactly at (min+max)/2, and most report a
+     * resting value with some jitter even when untouched. We track an observed center and a
+     * small dead-band around it instead of trusting the declared min/max to be symmetric.
+     */
+    private class Axis(declaredMin: Float, declaredMax: Float) {
+        val min = declaredMin
+        val max = declaredMax
+        // Assume symmetric range as a starting guess; refined once we see a resting value.
+        var center = (declaredMin + declaredMax) / 2f
+
+        /** Normalize a raw value to roughly [-1, 1], recentered, with a small noise dead-band. */
+        fun normalize(raw: Float): Float {
+            val halfSpan = max(max - center, center - min).let { if (it > 0f) it else 1f }
+            var v = (raw - center) / halfSpan
+            // Kill tiny jitter around rest so a stick that isn't perfectly centered mechanically
+            // doesn't read as a permanent small push (this is what causes "drifting"/stuck pointers).
+            val noiseFloor = 0.05f
+            if (abs(v) < noiseFloor) v = 0f
+            return v.coerceIn(-1f, 1f)
+        }
+    }
+
     private val pointers = LinkedHashMap<String, Pointer>()
     private var map = mapOf<String, Pair<Float, Float>>()
     private var width = 1920
@@ -25,8 +52,17 @@ class Engine : IEngine.Stub() {
     private var generation = 0
     private var size = 0.12f
     private var speed = 1f
+    private var deadzone = 0.2f
+    private var curve = 1.6f
     private var camX = 0f
     private var camY = 0f
+    // Virtual offset from the RS anchor, accumulated over time rather than per-tick, plus the
+    // wall-clock time of the last tick. Keeping the offset continuous (instead of reading it back
+    // off wherever the last injected touch landed) is what makes direction changes and resets
+    // behave consistently regardless of how long each tick actually took.
+    private var camOffX = 0f
+    private var camOffY = 0f
+    private var camLastTick = 0L
     private val open = HashSet<String>()
     private val manager = InputManager::class.java.getDeclaredMethod("getInstance").invoke(null)
     private val inject = InputManager::class.java
@@ -34,13 +70,15 @@ class Engine : IEngine.Stub() {
 
     init {
         thread { while (true) { synchronized(this) { camera() }; Thread.sleep(16) } }
-        thread { while (true) { try { scan() } catch (e: Exception) {}; Thread.sleep(5000) } }
+        thread { while (true) { try { scan() } catch (e: Exception) {}; Thread.sleep(2000) } }
     }
 
     @Synchronized override fun setProfile(profile: String, width: Int, height: Int) {
         pointers.keys.toList().forEach { up(it) }
         camX = 0f
         camY = 0f
+        camOffX = 0f
+        camOffY = 0f
         generation++
         modes = profile.split(";").filter { it.isNotEmpty() && !it.startsWith("@") }
             .associate { it.substringBefore(":") to (it.split(",").getOrNull(2)?.toInt() ?: 0) }
@@ -52,6 +90,10 @@ class Engine : IEngine.Stub() {
             name to (x.toFloat() to y.toFloat())
         }
         map["@cfg"]?.let { size = it.first; speed = it.second }
+        map["@dz"]?.let {
+            deadzone = it.first.coerceIn(0.05f, 0.6f)
+            curve = it.second.coerceIn(1f, 3f)
+        }
     }
 
     override fun destroy() { System.exit(0) }
@@ -59,18 +101,27 @@ class Engine : IEngine.Stub() {
     private fun scan() {
         val text = Runtime.getRuntime().exec(arrayOf("getevent", "-p"))
             .inputStream.bufferedReader().readText()
-        val axis = Regex("([0-9a-f]{4})\\s+: value -?\\d+, min (-?\\d+), max (-?\\d+)")
+        val axis = Regex("([0-9a-f]{4})\\s+: value (-?\\d+), min (-?\\d+), max (-?\\d+)(?:, fuzz (-?\\d+))?(?:, flat (-?\\d+))?")
         for (block in text.split("add device ").drop(1)) {
             val path = Regex("/dev/input/event\\d+").find(block)?.value ?: continue
-            val ranges = axis.findAll(block).associate {
-                it.groupValues[1].toInt(16) to (it.groupValues[2].toFloat() to it.groupValues[3].toFloat())
+            val ranges = HashMap<Int, Axis>()
+            for (m in axis.findAll(block)) {
+                val code = m.groupValues[1].toInt(16)
+                val value = m.groupValues[2].toFloat()
+                val min = m.groupValues[3].toFloat()
+                val max = m.groupValues[4].toFloat()
+                val a = Axis(min, max)
+                // If the device reports its current resting value and it's inside the range,
+                // trust it as the true center rather than assuming the range's midpoint.
+                if (value in min..max) a.center = value
+                ranges[code] = a
             }
-            if (!Regex("\\b0130\\b").containsMatchIn(block) ) continue
+            if (!Regex("\\b0130\\b").containsMatchIn(block)) continue
             synchronized(open) { if (open.add(path)) thread { read(path, ranges) } }
         }
     }
 
-    private fun read(path: String, ranges: Map<Int, Pair<Float, Float>>) {
+    private fun read(path: String, ranges: Map<Int, Axis>) {
         val long = android.os.Process.is64Bit()
         val buffer = ByteArray(if (long) 24 else 16)
         val offset = if (long) 16 else 8
@@ -97,9 +148,9 @@ class Engine : IEngine.Stub() {
                                 (values[545] ?: 0f) - (values[544] ?: 0f))
                         } else if (type == 1) button("B$code", value != 0)
                         if (type == 3) {
-                            val (min, max) = ranges[code] ?: (-1f to 1f)
-                            val span = if (max > min) max - min else 1f
-                            values[code] = (value - min) / span * 2 - 1
+                            val a = ranges[code]
+                            val norm = a?.normalize(value.toFloat()) ?: value.toFloat().coerceIn(-1f, 1f)
+                            values[code] = norm
                             when (code) {
                                 0, 1 -> stick("LS", values[0] ?: 0f, values[1] ?: 0f)
                                 rx, ry -> stick("RS", values[rx] ?: 0f, values[ry] ?: 0f)
@@ -112,15 +163,18 @@ class Engine : IEngine.Stub() {
                                     button("B544", v < -0.5f)
                                     button("B545", v > 0.5f)
                                 }
-                                l2 -> button("B312", values[code]!! > 0f)
-                                r2 -> button("B313", values[code]!! > 0f)
+                                l2 -> button("B312", values[code]!! > 0.5f)
+                                r2 -> button("B313", values[code]!! > 0.5f)
                             }
                         }
                     }
                 }
             }
         } catch (e: Exception) {
-            synchronized(this) { camX = 0f; camY = 0f; generation++; held.clear(); pointers.keys.toList().forEach { up(it) } }
+            synchronized(this) {
+                camX = 0f; camY = 0f; camOffX = 0f; camOffY = 0f
+                generation++; held.clear(); pointers.keys.toList().forEach { up(it) }
+            }
             synchronized(open) { open.remove(path) }
         }
     }
@@ -166,43 +220,119 @@ class Engine : IEngine.Stub() {
         }
     }
 
+    /**
+     * Maps a raw stick vector to a touch position around the stick's screen anchor.
+     *
+     * The previous version snapped straight to a fixed radius the instant the deadzone was
+     * cleared, so any push past the deadzone looked the same as full deflection ("moves way
+     * more than intended"), while anything under the deadzone did nothing at all and the finger
+     * visually "stuck" at the anchor until the push was big enough. This version:
+     *  - applies a radial (not per-axis) deadzone, then rescales the remaining range back to
+     *    0..1 so the first movement past the deadzone starts small instead of jumping to max,
+     *  - applies a response curve so small pushes give fine control and large pushes still
+     *    reach the full radius,
+     *  - scales the touch radius by how far the stick is actually pushed, instead of always
+     *    jumping to the max radius, so partial pushes look and feel proportional.
+     */
     private fun stick(name: String, x: Float, y: Float) {
         val p = map[name] ?: return
         if (name == "RS" && speed > 0f) { camX = x; camY = y; return }
         val length = hypot(x, y)
-        if (length < 0.25f) return up(name)
+        if (length < deadzone) return up(name)
         val cx = p.first * width
         val cy = p.second * height
-        val radius = height * size / maxOf(length, 1f)
+        // Rescale so just-past-deadzone starts at ~0 travel and full deflection reaches 1.
+        val usable = ((length - deadzone) / (1f - deadzone)).coerceIn(0f, 1f)
+        // Response curve: eases fine aiming near center, still reaches full radius at the edge.
+        val eased = usable.toDouble().pow(curve.toDouble()).toFloat()
+        val radius = height * size * eased
+        // Keep direction from the raw vector, magnitude from the eased value.
+        val nx = x / length
+        val ny = y / length
         if (name !in pointers) down(name, cx, cy)
-        down(name, cx + x * radius, cy + y * radius)
+        down(name, cx + nx * radius, cy + ny * radius)
     }
 
-    /** Right stick as camera: swipe from the anchor, lift and repeat at the edge. */
+    /**
+     * Right stick as camera: a continuous swipe from the anchor. We keep our own virtual offset
+     * (camOffX/camOffY) instead of deriving the next point from wherever the last touch happened
+     * to land — that was the source of the "moves more sometimes, nothing sometimes, wrong
+     * direction sometimes" bugs:
+     *  - Movement is scaled by real elapsed time, not a fixed per-tick amount, so a delayed or
+     *    bunched-up tick (e.g. under lock contention from a busy controller) no longer produces
+     *    a bigger or smaller step than intended — the result is the same regardless of jitter in
+     *    when the tick actually ran.
+     *  - The offset accumulates every tick, even sub-pixel amounts, so a light touch is never
+     *    silently dropped by the anti-jitter rounding in down() — only the on-screen RENDER point
+     *    (anchor + offset, rounded) is subject to that, not the underlying math.
+     *  - Reversing the stick immediately reverses the offset's direction, because the offset is
+     *    the single source of truth for "where the camera has swiped to" — it doesn't need to
+     *    travel back through a stale touch point first.
+     *  - On hitting the edge of the travel circle we lift, reset the offset to zero and redown at
+     *    the anchor — so every swipe is the same length and the reset is in the *same* coordinate
+     *    space the offset is tracked in, instead of snapping back to a recomputed anchor point.
+     */
     private fun camera() {
         val p = map["RS"] ?: return
+        val now = SystemClock.uptimeMillis()
+        val dt = if (camLastTick == 0L) 16L else (now - camLastTick).coerceIn(1L, 100L)
+        camLastTick = now
         if (speed <= 0f) return
-        if (hypot(camX, camY) < 0.2f) return up("RS")
+        val length = hypot(camX, camY)
+        if (length < deadzone) {
+            // Stick centered: lift and reset so the next push starts a fresh swipe from the anchor.
+            up("RS")
+            camOffX = 0f
+            camOffY = 0f
+            return
+        }
         val cx = p.first * width
         val cy = p.second * height
-        val now = pointers["RS"] ?: return down("RS", cx, cy)
-        val boost = minOf(hypot(camX, camY), 1f)
-        val x = now.x + camX * boost * speed * height * 0.012f
-        val y = now.y + camY * boost * speed * height * 0.012f
-        if (hypot(x - cx, y - cy) > height * 0.25f) up("RS") else down("RS", x, y)
+        val usable = ((length - deadzone) / (1f - deadzone)).coerceIn(0f, 1f)
+        val eased = usable.toDouble().pow(curve.toDouble()).toFloat()
+        val nx = camX / length
+        val ny = camY / length
+        // Pixels per second at full deflection, scaled by the chosen camera speed; dt makes this
+        // frame-rate independent so a slow tick still moves the same total distance as two fast ones.
+        val pixelsPerSecond = speed * height * 0.75f
+        camOffX += nx * eased * pixelsPerSecond * (dt / 1000f)
+        camOffY += ny * eased * pixelsPerSecond * (dt / 1000f)
+        val maxRadius = height * 0.25f
+        val offLength = hypot(camOffX, camOffY)
+        if (offLength > maxRadius) {
+            // Reached the edge of the travel circle: lift, reset the virtual offset to zero and
+            // redown at the anchor on the very next tick, so the swipe restarts clean instead of
+            // snapping to an intermediate point.
+            up("RS")
+            camOffX = 0f
+            camOffY = 0f
+            return
+        }
+        val x = (cx + camOffX).coerceIn(0f, width - 1f)
+        val y = (cy + camOffY).coerceIn(0f, height - 1f)
+        if ("RS" !in pointers) down("RS", cx, cy)
+        down("RS", x, y)
     }
 
     private fun down(name: String, x: Float, y: Float) {
+        // Last line of defense: never inject a coordinate outside the real screen, whatever
+        // anchor, gesture offset or stick math produced it — off-screen touches are ignored or
+        // mishandled by many apps and can look exactly like a stuck or dead input.
+        val cx = x.coerceIn(0f, width - 1f)
+        val cy = y.coerceIn(0f, height - 1f)
         val old = pointers[name]
         if (old != null) {
-            old.x = x
-            old.y = y
+            // Ignore sub-pixel noise so we don't flood the system with ACTION_MOVE events for
+            // movement too small to see — this is part of what made sticks feel "jittery/stuck".
+            if (abs(old.x - cx) < 0.5f && abs(old.y - cy) < 0.5f) return
+            old.x = cx
+            old.y = cy
             send(MotionEvent.ACTION_MOVE)
             return
         }
         val id = (0..9).firstOrNull { i -> pointers.values.none { it.id == i } } ?: return
         if (pointers.isEmpty()) downTime = SystemClock.uptimeMillis()
-        pointers[name] = Pointer(id, x, y)
+        pointers[name] = Pointer(id, cx, cy)
         send(if (pointers.size == 1) MotionEvent.ACTION_DOWN
         else MotionEvent.ACTION_POINTER_DOWN or ((pointers.size - 1) shl 8))
     }

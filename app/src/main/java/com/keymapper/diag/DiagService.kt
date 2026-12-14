@@ -62,7 +62,7 @@ class DiagService : AccessibilityService() {
             Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) return
         binding = true
         val args = Shizuku.UserServiceArgs(ComponentName(packageName, Engine::class.java.name))
-            .daemon(false).processNameSuffix("engine").version(12)
+            .daemon(false).processNameSuffix("engine").version(15)
         try { Shizuku.bindUserService(args, connection) }
         catch (e: Exception) { binding = false; toast("Shizuku error: ${e.message}") }
         handler.postDelayed({ if (engine == null) binding = false }, 10000)
@@ -111,7 +111,8 @@ class DiagService : AccessibilityService() {
     fun apply() {
         val profile = prefs.getString(game, "") ?: ""
         send(if (paused || editor != null || menu != null || profile.isEmpty()) ""
-            else "$profile;@cfg:${cfg.getFloat("size", 0.12f)},${cfg.getFloat("speed", 1f)}")
+            else "$profile;@cfg:${cfg.getFloat("size", 0.12f)},${cfg.getFloat("speed", 1f)}" +
+                ";@dz:${cfg.getFloat("deadzone", 0.2f)},${cfg.getFloat("curve", 1.6f)}")
     }
 
     private fun overlay(view: View, w: Int, h: Int, place: Int) {

@@ -168,6 +168,10 @@ class MainActivity : Activity() {
         choice("Stick size", "size", 0.12f, listOf(0.08f, 0.12f, 0.16f), listOf("Small", "Medium", "Large"))
         choice("Right stick", "speed", 1f, listOf(0f, 0.5f, 0.75f, 1f, 1.5f, 2f, 3f),
             listOf("Joystick", "Camera 0.5x", "Camera 0.75x", "Camera 1x", "Camera 1.5x", "Camera 2x", "Camera 3x"))
+        choice("Stick deadzone", "deadzone", 0.2f, listOf(0.1f, 0.15f, 0.2f, 0.3f),
+            listOf("Tight (sensitive)", "Small", "Normal", "Wide (for drifting sticks)"))
+        choice("Stick response", "curve", 1.6f, listOf(1f, 1.6f, 2.2f),
+            listOf("Linear", "Balanced", "Precise near center"))
     }
 
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {

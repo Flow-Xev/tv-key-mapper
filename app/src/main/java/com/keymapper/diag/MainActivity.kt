@@ -18,6 +18,7 @@ import rikka.shizuku.Shizuku
 class MainActivity : Activity() {
     private val pages = listOf("Dashboard", "Controllers", "Game profiles", "Menu button", "Settings", "How to use")
     private var page = 0
+    private val tabs = mutableListOf<TextView>()
     private var assigning = false
     private lateinit var content: LinearLayout
     private var live: TextView? = null
@@ -35,10 +36,13 @@ class MainActivity : Activity() {
             setPadding(32, 48, 24, 32)
         }
         pages.forEachIndexed { i, name ->
-            val item = card(name) { page = i; show() }
-            item.setOnFocusChangeListener { _, focused ->
-                if (focused && page != i) { page = i; assigning = false; show() }
+            val item = card(name) {
+                page = i
+                assigning = false
+                show()
+                content.getChildAt(0)?.requestFocus()
             }
+            tabs.add(item)
             side.addView(item, spaced())
         }
         content = LinearLayout(this).apply {
@@ -70,6 +74,7 @@ class MainActivity : Activity() {
         isClickable = true
         background = StateListDrawable().apply {
             addState(intArrayOf(android.R.attr.state_focused), shape(0xFF2B2E35.toInt(), -1, 4))
+            addState(intArrayOf(android.R.attr.state_activated), shape(0xFF23262C.toInt(), 0xFFC8CCD2.toInt(), 2))
             addState(intArrayOf(), shape(0xFF15171B.toInt(), 0xFF2C2F36.toInt(), 1))
         }
         setOnClickListener { action() }
@@ -81,6 +86,7 @@ class MainActivity : Activity() {
     private fun show() {
         val focus = content.indexOfChild(currentFocus)
         content.removeAllViews()
+        tabs.forEachIndexed { i, tab -> tab.isActivated = i == page }
         live = null
         sticks = null
         DiagService.instance?.connect()
@@ -140,8 +146,8 @@ class MainActivity : Activity() {
     private fun help() {
         add("1. Open your game and press your shortcut")
         add("2. Pick an Auto layout, or Edit mappings")
-        add("3. Press a controller button, then move its ring with the remote arrows")
-        add("4. Press your shortcut again to save")
+        add("3. Choose a button, press OK, move it with arrows, press OK")
+        add("4. Choose Save and exit")
     }
 
     private fun shortcut() {

@@ -31,6 +31,8 @@ class DiagService : AccessibilityService() {
     private val cfg by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
     private var items = LinkedHashMap<String, Pair<Float, Float>>()
     private var selected = "LS"
+    private var row = 0
+    private var moving = false
     private val modes = HashMap<String, Int>()
     private val types = listOf("Hold", "Tap once", "Toggle", "Double tap",
         "Swipe up", "Swipe down", "Swipe left", "Swipe right")
@@ -60,7 +62,7 @@ class DiagService : AccessibilityService() {
             Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) return
         binding = true
         val args = Shizuku.UserServiceArgs(ComponentName(packageName, Engine::class.java.name))
-            .daemon(false).processNameSuffix("engine").version(11)
+            .daemon(false).processNameSuffix("engine").version(12)
         try { Shizuku.bindUserService(args, connection) }
         catch (e: Exception) { binding = false; toast("Shizuku error: ${e.message}") }
         handler.postDelayed({ if (engine == null) binding = false }, 10000)
@@ -191,32 +193,60 @@ class DiagService : AccessibilityService() {
             return ours
         }
         if (editor == null) return false
+        val up = e.keyCode == KeyEvent.KEYCODE_DPAD_UP
+        val downKey = e.keyCode == KeyEvent.KEYCODE_DPAD_DOWN
+        val left = e.keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+        val right = e.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+        val ok = e.keyCode == KeyEvent.KEYCODE_DPAD_CENTER || e.keyCode == KeyEvent.KEYCODE_ENTER
+        val back = e.keyCode == KeyEvent.KEYCODE_BACK
         when {
-            e.keyCode == KeyEvent.KEYCODE_DPAD_LEFT -> if (first) hold(-1f, 0f) else if (!down) release()
-            e.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT -> if (first) hold(1f, 0f) else if (!down) release()
-            e.keyCode == KeyEvent.KEYCODE_DPAD_UP -> if (first) hold(0f, -1f) else if (!down) release()
-            e.keyCode == KeyEvent.KEYCODE_DPAD_DOWN -> if (first) hold(0f, 1f) else if (!down) release()
-            e.keyCode == KeyEvent.KEYCODE_DPAD_CENTER || e.keyCode == KeyEvent.KEYCODE_ENTER ->
-                if (!down) {
-                    if (e.eventTime - e.downTime > 800) {
-                        val next = (modes[selected] ?: 0) + 1
-                        if (selected.startsWith("B") && selected in items && next < types.size)
-                            modes[selected] = next
-                        else { items.remove(selected); modes.remove(selected) }
-                    } else {
-                        val all = (fixed + items.keys).distinct()
-                        selected = all[(all.indexOf(selected) + 1) % all.size]
-                    }
-                }
-            e.keyCode == KeyEvent.KEYCODE_BACK -> if (!down) closeEditor(false)
             KeyEvent.isGamepadButton(e.keyCode) && e.scanCode > 0 -> if (first) {
                 selected = "B${e.scanCode}"
                 items.getOrPut(selected) { 0.5f to 0.5f }
+                row = rows().indexOf(selected)
+                moving = true
             }
-            else -> return false
+            !(up || downKey || left || right || ok || back) -> return false
+            moving -> {
+                if (first && left) hold(-1f, 0f)
+                if (first && right) hold(1f, 0f)
+                if (first && up) hold(0f, -1f)
+                if (first && downKey) hold(0f, 1f)
+                if (!down) release()
+                if (!down && (ok || back)) moving = false
+            }
+            first && (up || downKey) -> {
+                val all = rows()
+                row = (row + (if (up) all.size - 1 else 1)) % all.size
+                selected = all[row]
+            }
+            first && (left || right) -> changeType(if (right) 1 else -1)
+            !down && (back || (ok && selected == "SAVE")) -> closeEditor(true)
+            !down && ok && selected == "CANCEL" -> closeEditor(false)
+            !down && ok -> {
+                items.getOrPut(selected) { 0.5f to 0.5f }
+                moving = true
+            }
         }
         editor?.invalidate()
         return true
+    }
+
+    private fun rows() = (fixed + items.keys).distinct() + listOf("SAVE", "CANCEL")
+
+    private fun changeType(direction: Int) {
+        if (selected == "SAVE" || selected == "CANCEL") return
+        // -1 means off. Sticks only switch between on and off.
+        val count = if (selected.startsWith("B")) types.size + 1 else 2
+        val now = if (selected in items) (modes[selected] ?: 0) else -1
+        val next = (now + 1 + direction + count) % count - 1
+        if (next < 0) {
+            items.remove(selected)
+            modes.remove(selected)
+        } else {
+            items.getOrPut(selected) { 0.5f to 0.5f }
+            modes[selected] = next
+        }
     }
 
     private fun release() {
@@ -251,6 +281,7 @@ class DiagService : AccessibilityService() {
         "B310" -> "LB"; "B311" -> "RB"; "B312" -> "LT"; "B313" -> "RT"
         "B314" -> "Select"; "B315" -> "Start"
         "B544" -> "Up"; "B545" -> "Down"; "B546" -> "Left"; "B547" -> "Right"
+        "SAVE" -> "Save and exit"; "CANCEL" -> "Cancel changes"
         else -> name
     }
 
@@ -265,6 +296,8 @@ class DiagService : AccessibilityService() {
             modes[name] = pos.split(",").getOrNull(2)?.toInt() ?: 0
         }
         selected = "LS"
+        row = 0
+        moving = false
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 34f; textAlign = Paint.Align.CENTER }
         val view = object : View(this) {
             override fun onDraw(c: Canvas) {
@@ -276,7 +309,7 @@ class DiagService : AccessibilityService() {
                     paint.style = Paint.Style.STROKE
                     paint.strokeWidth = if (active) 6f else 3f
                     paint.color = if (active) Color.WHITE else Color.LTGRAY
-                    if (active) {
+                    if (active && moving) {
                         c.drawLine(x, 0f, x, height.toFloat(), paint)
                         c.drawLine(0f, y, width.toFloat(), y, paint)
                     }
@@ -285,16 +318,41 @@ class DiagService : AccessibilityService() {
                     c.drawCircle(x, y, 5f, paint)
                     c.drawText(label(name), x, y - 54, paint)
                 }
-                val type = if (selected !in items) "press an arrow to add it"
-                    else if (selected.startsWith("B")) types[modes[selected] ?: 0] else "stick"
-                // Keep the help panel away from the marker being placed.
-                val top = if ((items[selected]?.second ?: 0.5f) < 0.3f) height - 190f else 20f
-                paint.color = 0xDD111216.toInt()
-                c.drawRoundRect(width * 0.15f, top, width * 0.85f, top + 160, 20f, 20f, paint)
-                paint.color = Color.WHITE
-                c.drawText("${label(selected)}: $type", width / 2f, top + 45, paint)
-                c.drawText("Arrows: move    OK: next    Hold OK: change type", width / 2f, top + 95, paint)
-                c.drawText("Shortcut: SAVE    Back: cancel", width / 2f, top + 140, paint)
+                paint.textAlign = Paint.Align.LEFT
+                if (moving) {
+                    val top = if ((items[selected]?.second ?: 0.5f) < 0.3f) height - 110f else 20f
+                    paint.color = 0xDD111216.toInt()
+                    c.drawRoundRect(width * 0.2f, top, width * 0.8f, top + 90, 20f, 20f, paint)
+                    paint.color = Color.WHITE
+                    c.drawText("${label(selected)}: arrows move, OK when done", width * 0.22f, top + 57, paint)
+                } else {
+                    val all = rows()
+                    val rowHeight = minOf(48f, (height - 140f) / all.size)
+                    // Show the list on the side away from the selected marker.
+                    val x = if ((items[selected]?.first ?: 1f) < 0.5f) width - 540f else 20f
+                    paint.color = 0xEE111216.toInt()
+                    c.drawRoundRect(x, 10f, x + 520, 130 + rowHeight * all.size, 20f, 20f, paint)
+                    paint.textSize = 26f
+                    paint.color = Color.LTGRAY
+                    c.drawText("Up/Down: choose   OK: place", x + 24, 48f, paint)
+                    c.drawText("Left/Right: tap type   Back: save", x + 24, 84f, paint)
+                    paint.textSize = rowHeight * 0.65f
+                    all.forEachIndexed { i, name ->
+                        val y = 110 + i * rowHeight
+                        if (i == row) {
+                            paint.color = Color.WHITE
+                            c.drawRoundRect(x + 10, y, x + 510, y + rowHeight, 10f, 10f, paint)
+                        }
+                        paint.color = if (i == row) Color.BLACK else Color.WHITE
+                        val state = if (name == "SAVE" || name == "CANCEL") ""
+                            else if (name !in items) "off"
+                            else if (name.startsWith("B")) types[modes[name] ?: 0] else "on"
+                        c.drawText(label(name), x + 24, y + rowHeight * 0.75f, paint)
+                        c.drawText(state, x + 320, y + rowHeight * 0.75f, paint)
+                    }
+                    paint.textSize = 34f
+                }
+                paint.textAlign = Paint.Align.CENTER
             }
         }
         windows.addView(view, WindowManager.LayoutParams(-1, -1,

@@ -1,0 +1,44 @@
+plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+
+def ksFile = System.getenv("KEYSTORE_FILE")
+def hasRelease = ksFile != null && file(ksFile).exists()
+
+android {
+    buildFeatures { aidl true; buildConfig true }
+    namespace 'com.keymapper.diag'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'com.keymapper.diag'
+        minSdk 26
+        targetSdk 34
+        versionCode((System.getenv("VERSION_CODE") ?: "10").toInteger())
+        versionName(System.getenv("VERSION_NAME") ?: "1.0")
+    }
+    signingConfigs {
+        if (hasRelease) {
+            release {
+                storeFile file(ksFile)
+                storeType System.getenv("KEYSTORE_TYPE") ?: "pkcs12"
+                storePassword System.getenv("KEYSTORE_PASSWORD")
+                keyAlias System.getenv("KEY_ALIAS") ?: "tvkm"
+                keyPassword System.getenv("KEY_PASSWORD") ?: System.getenv("KEYSTORE_PASSWORD")
+                enableV1Signing true
+                enableV2Signing true
+                enableV3Signing true
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig hasRelease ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    kotlinOptions { jvmTarget = '17' }
+    lint { abortOnError false; checkReleaseBuilds false }
+}
+dependencies {
+    implementation 'dev.rikka.shizuku:api:13.1.5'
+    implementation 'dev.rikka.shizuku:provider:13.1.5'
+}
